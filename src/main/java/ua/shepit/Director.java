@@ -10,6 +10,7 @@ import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.sounds.SoundEvent;
+import net.minecraft.sounds.SoundEvents;
 import net.minecraft.sounds.SoundSource;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.entity.LivingEntity;
@@ -34,7 +35,9 @@ public class Director {
     private record Line(String text, int[] ticks) {}
     private static final List<Line> QUEUE = new ArrayList<>();
 
-    private int shadowTimer = 2400, knockTimer = 600, chatTimer = 1200, knocks, knockGap;
+    private int digTimer = 2400, digLeft, digGap;
+    private BlockPos digAt;
+    private int shadowTimer = 400, knockTimer = 600, chatTimer = 1200, knocks, knockGap;
     private BlockPos knockAt;
 
     static void say(String text, int delay) {
@@ -64,12 +67,26 @@ public class Director {
         boolean indoors = !level.canSeeSky(p.blockPosition().above());
         RandomSource r = level.random;
 
-        // Силует
-        if (!s.joined || !s.gone) {
-            if (--shadowTimer <= 0) {
-                boolean ok = indoors ? atWindow(level, p) : farAway(level, p);
-                int base = day <= 2 ? 4800 : day <= 5 ? 2600 : 3600;
-                shadowTimer = ok ? base + r.nextInt(2400) : 200;
+        // Силует: з першого дня
+        if (--shadowTimer <= 0) {
+            boolean ok = indoors && atWindow(level, p);
+            if (!ok) ok = farAway(level, p);
+            int base = day <= 5 ? 800 : 1200;
+            shadowTimer = ok ? base + r.nextInt(700) : 100;
+        }
+
+        // Хтось копає під землею
+        if (digLeft == 0 && --digTimer <= 0) startDig(level, p);
+        if (digLeft > 0 && --digGap <= 0) {
+            if (p.getXRot() > 70) {
+                digLeft = 0; // дивишся під ноги - воно затихає
+            } else {
+                boolean broke = digLeft % 5 == 0;
+                level.playSound(null, digAt, broke ? SoundEvents.STONE_BREAK : SoundEvents.STONE_HIT,
+                        SoundSource.BLOCKS, 1f, 0.6f + r.nextFloat() * 0.2f);
+                if (broke) digAt = digAt.above();
+                digLeft--;
+                digGap = broke ? 25 : 7;
             }
         }
 
@@ -159,9 +176,20 @@ public class Director {
 
     private boolean farAway(ServerLevel level, ServerPlayer p) {
         // збоку від погляду, щоб ти помітив його краєм ока
-        float side = (level.random.nextBoolean() ? 1 : -1) * (35 + level.random.nextInt(25));
-        BlockPos pos = ground(level, p, 28 + level.random.nextInt(22), side);
-        return pos != null && shadow(level, p, pos, 14);
+        for (int i = 0; i < 12; i++) {
+            float side = (level.random.nextBoolean() ? 1 : -1) * (25 + level.random.nextInt(30));
+            BlockPos pos = ground(level, p, 18 + level.random.nextInt(22), side);
+            if (pos != null && Math.abs(pos.getY() - p.getY()) < 12) return shadow(level, p, pos, 10);
+        }
+        return false;
+    }
+
+    private void startDig(ServerLevel level, ServerPlayer p) {
+        var r = level.random;
+        digAt = p.blockPosition().offset(r.nextInt(7) - 3, -7, r.nextInt(7) - 3);
+        digLeft = 25;
+        digGap = 0;
+        digTimer = 1800 + r.nextInt(2400);
     }
 
     private boolean atWindow(ServerLevel level, ServerPlayer p) {
@@ -231,16 +259,19 @@ public class Director {
 
     @SubscribeEvent
     public void chat(ServerChatEvent e) {
-        Story s = Story.get(e.getPlayer().server.overworld());
+        ServerPlayer p = e.getPlayer();
+        Story s = Story.get(p.server.overworld());
         if (!s.joined || s.gone) return;
         String m = e.getRawText().toLowerCase();
         boolean c = s.trustDay > 0;
-        String answer = m.contains("привіт") ? (c ? "ми вже віталися. багато разів" : "привіт! я Сашко")
+        String backup = m.contains("привіт") ? (c ? "ми вже віталися. багато разів" : "привіт! я Сашко")
                 : m.contains("хто ти") ? (c ? "а хто тоді ти?" : "просто гравець, чесно")
+                : m.contains("як ти") || m.contains("як справи") ? (c ? "тут холодно. внизу" : "норм, а ти?")
+                : m.contains("копа") ? (c ? "це не я. я тут, нагорі. зараз" : "чув? мабуть, печера")
                 : m.contains("йди") || m.contains("вийди") ? (c ? "ти сам мене впустив" : "чого ти так? я ж допомогти")
                 : m.contains("силует") || m.contains("бачив") ? (c ? "він питав про тебе" : "нікого не бачив. може, здалося")
                 : (c ? "повтори. тільки тихіше" : "ага, зрозумів");
-        say(answer, 50 + e.getPlayer().getRandom().nextInt(60));
+        AiChat.reply(p.server, e.getRawText(), c, backup);
     }
 
     @SubscribeEvent
@@ -265,12 +296,18 @@ public class Director {
                     ServerPlayer p = c.getSource().getPlayerOrException();
                     return farAway(p.serverLevel(), p) ? 1 : 0;
                 }))
+                .then(Commands.literal("dig").executes(c -> {
+                    ServerPlayer p = c.getSource().getPlayerOrException();
+                    startDig(p.serverLevel(), p);
+                    return 1;
+                }))
                 .then(Commands.literal("reset").executes(c -> {
                     Story s = Story.get(c.getSource().getServer().overworld());
                     s.start = -1; s.trust = s.trustDay = s.whispers = 0;
                     s.joined = s.gone = false; s.friend = null;
                     s.setDirty();
                     QUEUE.clear();
+                    AiChat.clear();
                     return 1;
                 })));
     }
